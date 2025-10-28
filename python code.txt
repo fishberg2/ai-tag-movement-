@@ -1,0 +1,309 @@
+import cv2
+import numpy as np
+import socket
+import json
+import time
+
+class ArUcoNavigationSystem:
+    def __init__(self, camera_id=0, esp32_ip="192.168.0.232", esp32_port=8888):
+        """
+        Initialize the ArUco marker tracking system
+        
+        Args:
+            camera_id: Camera device ID (default 0)
+            esp32_ip: IP address of ESP32
+            esp32_port: Port number for ESP32 communication
+        """
+        # Initialize camera with DirectShow backend for Windows
+        self.cap = cv2.VideoCapture(camera_id, cv2.CAP_DSHOW)
+        if not self.cap.isOpened():
+            # Try without DirectShow
+            self.cap = cv2.VideoCapture(camera_id)
+        
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        
+        # Initialize ArUco detector (compatible with older OpenCV versions)
+        self.aruco_dict = cv2.aruco.Dictionary_get(cv2.aruco.DICT_4X4_50)
+        self.aruco_params = cv2.aruco.DetectorParameters_create()
+        
+        # Camera calibration parameters (adjust for your camera)
+        # These are approximate values - for better accuracy, calibrate your camera
+        focal_length = 600
+        center_x = 320
+        center_y = 240
+        
+        self.camera_matrix = np.array([
+            [focal_length, 0, center_x],
+            [0, focal_length, center_y],
+            [0, 0, 1]
+        ], dtype=np.float32)
+        
+        self.dist_coeffs = np.zeros((5, 1))  # Assuming no lens distortion
+        
+        self.marker_size = 0.05  # Marker size in meters (5cm)
+        
+        # Define marker IDs
+        self.ROBOT_MARKER_ID = 0
+        self.GOAL1_MARKER_ID = 1
+        self.GOAL2_MARKER_ID = 2
+        
+        # ESP32 communication
+        self.esp32_ip = esp32_ip
+        self.esp32_port = esp32_port
+        self.sock = None
+        self.setup_socket()
+        
+    def setup_socket(self):
+        """Setup UDP socket for ESP32 communication"""
+        try:
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.sock.settimeout(0.1)
+            print(f"Socket configured for {self.esp32_ip}:{self.esp32_port}")
+        except Exception as e:
+            print(f"Socket setup error: {e}")
+    
+    def detect_markers(self, frame):
+        """Detect ArUco markers in frame"""
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        
+        # Use older OpenCV API (compatible with OpenCV 4.5.x and earlier)
+        corners, ids, rejected = cv2.aruco.detectMarkers(gray, self.aruco_dict, parameters=self.aruco_params)
+        
+        markers = []
+        if ids is not None:
+            # Estimate pose for each marker
+            rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
+                corners, self.marker_size, self.camera_matrix, self.dist_coeffs
+            )
+            
+            for i, marker_id in enumerate(ids.flatten()):
+                marker_info = {
+                    'id': int(marker_id),
+                    'corners': corners[i][0],
+                    'rvec': rvecs[i][0],
+                    'tvec': tvecs[i][0]
+                }
+                markers.append(marker_info)
+        
+        return markers
+    
+    def calculate_navigation_data(self, robot_marker, goal1_marker, goal2_marker):
+        """
+        Calculate navigation data from detected markers
+        
+        Returns dict with:
+        - robot_x, robot_y, robot_angle: Robot position and orientation
+        - goal1_distance, goal1_angle: Distance and angle to goal 1
+        - goal2_distance, goal2_angle: Distance and angle to goal 2
+        - closest_goal: Which goal is closer (1 or 2)
+        """
+        nav_data = {
+            'timestamp': time.time(),
+            'robot_detected': False,
+            'goal1_detected': False,
+            'goal2_detected': False
+        }
+        
+        if robot_marker:
+            # Robot position from camera
+            robot_pos = robot_marker['tvec']
+            robot_rvec = robot_marker['rvec']
+            
+            # Convert rotation vector to rotation matrix
+            robot_rot_matrix, _ = cv2.Rodrigues(robot_rvec)
+            
+            # Calculate yaw angle (rotation around Z-axis)
+            robot_angle = np.arctan2(robot_rot_matrix[1, 0], robot_rot_matrix[0, 0])
+            
+            nav_data['robot_detected'] = True
+            nav_data['robot_x'] = float(robot_pos[0])
+            nav_data['robot_y'] = float(robot_pos[1])
+            nav_data['robot_z'] = float(robot_pos[2])
+            nav_data['robot_angle'] = float(np.degrees(robot_angle))
+            
+            # Calculate vectors to goals
+            if goal1_marker:
+                goal1_pos = goal1_marker['tvec']
+                delta_x = goal1_pos[0] - robot_pos[0]
+                delta_y = goal1_pos[1] - robot_pos[1]
+                
+                goal1_distance = np.sqrt(delta_x**2 + delta_y**2)
+                goal1_angle = np.degrees(np.arctan2(delta_y, delta_x))
+                relative_angle = goal1_angle - np.degrees(robot_angle)
+                
+                # Normalize angle to [-180, 180]
+                relative_angle = ((relative_angle + 180) % 360) - 180
+                
+                nav_data['goal1_detected'] = True
+                nav_data['goal1_distance'] = float(goal1_distance)
+                nav_data['goal1_angle'] = float(relative_angle)
+                nav_data['goal1_x'] = float(goal1_pos[0])
+                nav_data['goal1_y'] = float(goal1_pos[1])
+            
+            if goal2_marker:
+                goal2_pos = goal2_marker['tvec']
+                delta_x = goal2_pos[0] - robot_pos[0]
+                delta_y = goal2_pos[1] - robot_pos[1]
+                
+                goal2_distance = np.sqrt(delta_x**2 + delta_y**2)
+                goal2_angle = np.degrees(np.arctan2(delta_y, delta_x))
+                relative_angle = goal2_angle - np.degrees(robot_angle)
+                
+                # Normalize angle to [-180, 180]
+                relative_angle = ((relative_angle + 180) % 360) - 180
+                
+                nav_data['goal2_detected'] = True
+                nav_data['goal2_distance'] = float(goal2_distance)
+                nav_data['goal2_angle'] = float(relative_angle)
+                nav_data['goal2_x'] = float(goal2_pos[0])
+                nav_data['goal2_y'] = float(goal2_pos[1])
+            
+            # Determine closest goal
+            if goal1_marker and goal2_marker:
+                nav_data['closest_goal'] = 1 if nav_data['goal1_distance'] < nav_data['goal2_distance'] else 2
+            elif goal1_marker:
+                nav_data['closest_goal'] = 1
+            elif goal2_marker:
+                nav_data['closest_goal'] = 2
+        
+        return nav_data
+    
+    def send_to_esp32(self, nav_data):
+        """Send navigation data to ESP32 via UDP"""
+        if self.sock:
+            try:
+                # Create compact data packet
+                packet = json.dumps(nav_data).encode('utf-8')
+                self.sock.sendto(packet, (self.esp32_ip, self.esp32_port))
+            except Exception as e:
+                print(f"Send error: {e}")
+    
+    def draw_detection(self, frame, markers):
+        """Draw detected markers and information on frame"""
+        for marker in markers:
+            # Draw marker corners
+            corners = marker['corners'].astype(int)
+            cv2.polylines(frame, [corners], True, (0, 255, 0), 2)
+            
+            # Draw marker center
+            center = corners.mean(axis=0).astype(int)
+            cv2.circle(frame, tuple(center), 5, (0, 0, 255), -1)
+            
+            # Draw axis
+            cv2.drawFrameAxes(frame, self.camera_matrix, self.dist_coeffs,
+                            marker['rvec'], marker['tvec'], self.marker_size * 0.5)
+            
+            # Label marker
+            marker_id = marker['id']
+            if marker_id == self.ROBOT_MARKER_ID:
+                label = "ROBOT"
+                color = (255, 0, 0)
+            elif marker_id == self.GOAL1_MARKER_ID:
+                label = "GOAL 1"
+                color = (0, 255, 255)
+            elif marker_id == self.GOAL2_MARKER_ID:
+                label = "GOAL 2"
+                color = (255, 0, 255)
+            else:
+                label = f"ID {marker_id}"
+                color = (128, 128, 128)
+            
+            cv2.putText(frame, label, (center[0] - 30, center[1] - 10),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+        
+        return frame
+    
+    def run(self):
+        """Main tracking loop"""
+        print("Starting ArUco Navigation System")
+        print(f"Robot Marker ID: {self.ROBOT_MARKER_ID}")
+        print(f"Goal 1 Marker ID: {self.GOAL1_MARKER_ID}")
+        print(f"Goal 2 Marker ID: {self.GOAL2_MARKER_ID}")
+        print("Press 'q' to quit")
+        print("\nNOTE: Use ArUco markers from DICT_4X4_50")
+        print("Generate markers at: https://chev.me/arucogen/")
+        
+        while True:
+            ret, frame = self.cap.read()
+            if not ret:
+                print("Failed to grab frame")
+                break
+            
+            # Detect markers
+            markers = self.detect_markers(frame)
+            
+            # Organize markers by ID
+            robot_marker = None
+            goal1_marker = None
+            goal2_marker = None
+            
+            for marker in markers:
+                if marker['id'] == self.ROBOT_MARKER_ID:
+                    robot_marker = marker
+                elif marker['id'] == self.GOAL1_MARKER_ID:
+                    goal1_marker = marker
+                elif marker['id'] == self.GOAL2_MARKER_ID:
+                    goal2_marker = marker
+            
+            # Calculate navigation data
+            nav_data = self.calculate_navigation_data(robot_marker, goal1_marker, goal2_marker)
+            
+            # Send to ESP32
+            self.send_to_esp32(nav_data)
+            
+            # Draw detections
+            frame = self.draw_detection(frame, markers)
+            
+            # Display navigation info on frame
+            y_offset = 30
+            if nav_data['robot_detected']:
+                cv2.putText(frame, f"Robot: ({nav_data['robot_x']:.2f}, {nav_data['robot_y']:.2f}) @ {nav_data['robot_angle']:.1f}deg",
+                           (10, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+                y_offset += 25
+            
+            if nav_data.get('goal1_detected'):
+                cv2.putText(frame, f"Goal 1: {nav_data['goal1_distance']:.2f}m, {nav_data['goal1_angle']:.1f}deg",
+                           (10, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+                y_offset += 25
+            
+            if nav_data.get('goal2_detected'):
+                cv2.putText(frame, f"Goal 2: {nav_data['goal2_distance']:.2f}m, {nav_data['goal2_angle']:.1f}deg",
+                           (10, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 255), 1)
+                y_offset += 25
+            
+            if nav_data.get('closest_goal'):
+                cv2.putText(frame, f"Closest: Goal {nav_data['closest_goal']}",
+                           (10, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+            
+            # Show frame
+            cv2.imshow('ArUco Navigation', frame)
+            
+            # Print navigation data to console
+            if nav_data['robot_detected']:
+                print(f"Nav Data: {nav_data}")
+            
+            # Check for quit
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
+        
+        # Cleanup
+        self.cap.release()
+        cv2.destroyAllWindows()
+        if self.sock:
+            self.sock.close()
+
+if __name__ == "__main__":
+    # Configuration
+    CAMERA_ID = 0  # Change if using different camera
+    ESP32_IP = "192.168.0.232"  # Change to your ESP32's IP address
+    ESP32_PORT = 8888
+    
+    # Create and run navigation system
+    nav_system = ArUcoNavigationSystem(
+        camera_id=CAMERA_ID,
+        esp32_ip=ESP32_IP,
+        esp32_port=ESP32_PORT
+    )
+    
+    nav_system.run()
